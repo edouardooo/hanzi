@@ -781,6 +781,7 @@ function viewMe() {
     <div style="padding:10px 0;font-size:15px">Voix des phrases<div class="small mute" style="margin:4px 0 8px">Les mots sont toujours lus par un locuteur natif. Pour les phrases : enchaînement des mots natifs, ou la voix chinoise de ton téléphone si elle est installée${ZHV ? " (détectée : " + esc(ZHV.name) + ")" : " (aucune détectée)"}.</div>
     ${[["fluid", "Voix fluides"], ["native", "Mots natifs"], ["device", "Voix du téléphone"]].map(([v, l]) => `<button class="pill" style="${(S.set.voice === v || (v === "fluid" && fluidOn())) ? "background:var(--blue);color:#fff" : ""}" data-act="setVoice" data-v="${v}">${l}</button>`).join(" ")} <button class="pill" data-act="testVoice">▶︎ Tester</button></div>
    </div>
+   ${pronCard()}
    ${pushCard()}
    <div class="card"><h3>Ma sauvegarde</h3><p class="small mute">${esc(cloudNote)}${lastCloud ? ` Dernier envoi : ${new Date(lastCloud).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}.` : ""} Les mises à jour de l'appli ne peuvent plus effacer ta progression : ce qui est sur le téléphone et ce qui est en ligne est fusionné, et une copie de ta meilleure progression est gardée à part.</p>
     <div class="row" style="flex-wrap:wrap;gap:8px"><button class="pill" data-act="bkExport">Copier mon code de sauvegarde</button><button class="pill" data-act="bkImport">Restaurer un code</button>${cloudReady ? `<button class="pill" data-act="bkList">Copies automatiques</button>` : ""}</div><div id="bkBox"></div></div>
@@ -911,7 +912,7 @@ function showEx() {
   if (!ex) return finish();
   const b = $("#sb"); b.innerHTML = ""; b.scrollTop = 0;
   setTimeout(() => paintBig(b), 0);
-  ({ intro: rIntro, theory: rTheory, mcq: rMcq, typepy: rType, build: rBuild, pairs: rPairs, write: rWrite, dict: rDict, speak: rSpeak, dialog: rDialog, digits: rDigits, exam: rExam, scene: rScene, sceneq: rSceneQ, role: rRole })[ex.type](ex, b);
+  ({ intro: rIntro, theory: rTheory, mcq: rMcq, typepy: rType, build: rBuild, pairs: rPairs, write: rWrite, dict: rDict, speak: rSpeak, dialog: rDialog, digits: rDigits, exam: rExam, scene: rScene, sceneq: rSceneQ, role: rRole, pairq: rPairQ })[ex.type](ex, b);
 }
 function next() { SES.i++; showEx(); }
 function feedback(ok, ex, detail) {
@@ -2238,6 +2239,421 @@ Object.assign(ACT, {
   async pushTest() { try { const r = await pushCall({ action: "test", id: S.push.id, secret: S.push.secret }); toast(r.result === "ok" ? "Notification envoyée" : "Échec : " + r.result); } catch (e) { toast("Échec de l'envoi"); } },
   async pushOff() { try { await pushCall({ action: "unsubscribe", id: S.push.id, secret: S.push.secret }); const reg = await navigator.serviceWorker.ready; const s = await reg.pushManager.getSubscription(); if (s) await s.unsubscribe(); } catch (e) {} S.push.on = false; save(); render(); toast("Rappel désactivé"); }
 });
+
+/* ---------- Coach de prononciation : reconnaissance son par son (initiale, finale, ton), hors ligne ---------- */
+// Kaldi-compatible 80-dim log-mel fbank (kaldi-native-fbank defaults used by sherpa-onnx:
+// 16 kHz, 25/10 ms, povey window, preemph 0.97, dc removal, snip_edges=false, low 20 Hz, high -400 Hz, power spectrum, no dither)
+const FB = (() => {
+  const SR = 16000, FL = 400, FS = 160, NFFT = 512, NB = 80, LOW = 20, HIGH = SR / 2 - 400;
+  const win = new Float32Array(FL); for (let i = 0; i < FL; i++) win[i] = Math.pow(0.5 - 0.5 * Math.cos(2 * Math.PI * i / (FL - 1)), 0.85);
+  const mel = f => 1127 * Math.log(1 + f / 700);
+  const mlo = mel(LOW), mhi = mel(HIGH), dm = (mhi - mlo) / (NB + 1);
+  const bins = []; // per mel bin: [start, weights]
+  for (let b = 0; b < NB; b++) {
+    const l = mlo + b * dm, c = l + dm, r = c + dm, w = new Float32Array(NFFT / 2 + 1); let st = -1, en = -1;
+    for (let k = 0; k <= NFFT / 2; k++) { const m = mel(SR * k / NFFT); let v = 0; if (m > l && m < r) v = m <= c ? (m - l) / (c - l) : (r - m) / (r - c); w[k] = v; if (v > 0) { if (st < 0) st = k; en = k; } }
+    bins.push([st, en, w]);
+  }
+  // FFT radix-2 (real input via complex)
+  const re = new Float64Array(NFFT), im = new Float64Array(NFFT), rev = new Uint16Array(NFFT);
+  for (let i = 0; i < NFFT; i++) { let r = 0, x = i; for (let j = 0; j < 9; j++) { r = (r << 1) | (x & 1); x >>= 1; } rev[i] = r; }
+  const cosT = new Float64Array(NFFT / 2), sinT = new Float64Array(NFFT / 2); for (let i = 0; i < NFFT / 2; i++) { cosT[i] = Math.cos(2 * Math.PI * i / NFFT); sinT[i] = -Math.sin(2 * Math.PI * i / NFFT); }
+  function fft() {
+    for (let i = 0; i < NFFT; i++) { const j = rev[i]; if (j > i) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+    for (let size = 2; size <= NFFT; size <<= 1) { const half = size >> 1, step = NFFT / size;
+      for (let i = 0; i < NFFT; i += size) for (let j = 0; j < half; j++) { const k = j * step, a = i + j, b = a + half, tr = re[b] * cosT[k] - im[b] * sinT[k], ti = re[b] * sinT[k] + im[b] * cosT[k]; re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti; } }
+  }
+  function compute(x) { // x: Float32Array 16 kHz in [-1,1]
+    const n = x.length, nf = Math.floor((n + FS / 2) / FS), out = new Float32Array(nf * NB), fr = new Float64Array(FL), pw = new Float64Array(NFFT / 2 + 1);
+    for (let f = 0; f < nf; f++) {
+      const start = f * FS + FS / 2 - FL / 2; // snip_edges=false: centred, reflected at edges
+      for (let i = 0; i < FL; i++) { let s = start + i; while (s < 0 || s >= n) s = s < 0 ? -s - 1 : 2 * n - 1 - s; fr[i] = x[s]; }
+      let mean = 0; for (let i = 0; i < FL; i++) mean += fr[i]; mean /= FL; for (let i = 0; i < FL; i++) fr[i] -= mean;
+      for (let i = FL - 1; i > 0; i--) fr[i] -= 0.97 * fr[i - 1]; fr[0] -= 0.97 * fr[0];
+      for (let i = 0; i < NFFT; i++) { re[i] = i < FL ? fr[i] * win[i] : 0; im[i] = 0; }
+      fft();
+      for (let k = 0; k <= NFFT / 2; k++) pw[k] = re[k] * re[k] + im[k] * im[k];
+      for (let b = 0; b < NB; b++) { const [st, en, w] = bins[b]; let e = 0; for (let k = st; k <= en; k++) e += w[k] * pw[k]; out[f * NB + b] = Math.log(Math.max(e, 1.1920929e-7)); }
+    }
+    return { data: out, frames: nf };
+  }
+  return { compute };
+})();
+
+// Évaluation de prononciation : petit modèle zipformer (sherpa-onnx KWS zh-en, Apache-2.0), unités = initiales + finales avec ton.
+// Score d'une suite attendue = log P(suite | audio) (transducteur, algorithme avant). Une unité est jugée fausse
+// si une variante (autre ton, initiale ou finale voisine) est plus probable de plus de MARGIN nats.
+const KWS = (() => {
+  let ort, enc, dec, joi, TOK, ITOK, encIn, encOut, ready = null;
+  const MARGIN = 2;
+  async function init(o, base, tokens) {
+    if (ready) return ready;
+    ort = o; TOK = tokens; ITOK = {}; Object.entries(TOK).forEach(([k, v]) => ITOK[v] = k);
+    const opt = { executionProviders: ["wasm"], graphOptimizationLevel: "all" };
+    ready = (async () => {
+      [enc, dec, joi] = await Promise.all(["encoder", "decoder", "joiner"].map(async n => ort.InferenceSession.create(typeof base === "function" ? await base(n) : base + n + ".onnx", opt)));
+      encIn = enc.inputNames; encOut = enc.outputNames;
+      return true;
+    })();
+    return ready;
+  }
+  function stateInit() {
+    const S = {};
+    const shapes = SHAPES;
+    for (const [name, shape, int] of shapes) S[name] = int ? new ort.Tensor("int64", new BigInt64Array(shape.reduce((a, b) => a * b, 1)), shape) : new ort.Tensor("float32", new Float32Array(shape.reduce((a, b) => a * b, 1)), shape);
+    return S;
+  }
+  let SHAPES = null;
+  async function encode(feat, nf) {
+    const T = 45, SH = 32, pad = 50, tot = nf + pad, x = new Float32Array(tot * 80).fill(-23.0259);
+    x.set(feat.subarray(0, nf * 80));
+    const st = stateInit(), outs = [];
+    for (let p = 0; p + T <= tot; p += SH) {
+      const r = await enc.run(Object.assign({ x: new ort.Tensor("float32", x.slice(p * 80, (p + T) * 80), [1, T, 80]) }, st));
+      outs.push(r[encOut[0]].data);
+      for (let i = 1; i < encOut.length; i++) st[encOut[i].replace("new_", "")] = r[encOut[i]];
+    }
+    const n = outs.reduce((a, o) => a + o.length, 0), E = new Float32Array(n); let o = 0; outs.forEach(v => { E.set(v, o); o += v.length; });
+    return { E, T: n / 320 };
+  }
+  // logits log-softmax pour chaque (trame, contexte) : renvoie Map(ctxKey -> Float32Array(T*V))
+  async function grid(E, T, ctxs, cache) {
+    const need = ctxs.filter(c => !cache.has(c.join(",")));
+    if (!need.length) return;
+    const y = new BigInt64Array(need.length * 2); need.forEach((c, i) => { y[2 * i] = BigInt(c[0]); y[2 * i + 1] = BigInt(c[1]); });
+    const D = (await dec.run({ y: new ort.Tensor("int64", y, [need.length, 2]) }))[dec.outputNames[0]].data;
+    const C = need.length, N = T * C, e = new Float32Array(N * 320), d = new Float32Array(N * 320);
+    for (let t = 0; t < T; t++) for (let c = 0; c < C; c++) { e.set(E.subarray(t * 320, t * 320 + 320), (t * C + c) * 320); d.set(D.subarray(c * 320, c * 320 + 320), (t * C + c) * 320); }
+    const L = (await joi.run({ encoder_out: new ort.Tensor("float32", e, [N, 320]), decoder_out: new ort.Tensor("float32", d, [N, 320]) }))[joi.outputNames[0]].data;
+    const V = L.length / N;
+    need.forEach((c, ci) => {
+      const g = new Float32Array(T * V);
+      for (let t = 0; t < T; t++) { const off = (t * C + ci) * V; let m = -1e30; for (let k = 0; k < V; k++) if (L[off + k] > m) m = L[off + k]; let s = 0; for (let k = 0; k < V; k++) s += Math.exp(L[off + k] - m); const lz = m + Math.log(s); for (let k = 0; k < V; k++) g[t * V + k] = L[off + k] - lz; }
+      cache.set(c.join(","), g); cache.V = V;
+    });
+  }
+  const ctxOf = (y, u) => { const h = [0, 0, ...y.slice(0, u)]; return h.slice(-2); };
+  function seqLogp(T, y, cache) {
+    const U = y.length, V = cache.V, G = []; for (let u = 0; u <= U; u++) G.push(cache.get(ctxOf(y, u).join(",")));
+    let prev = new Float64Array(U + 1).fill(-1e9), cur = new Float64Array(U + 1);
+    const lae = (a, b) => a > b ? a + Math.log1p(Math.exp(b - a)) : b + Math.log1p(Math.exp(a - b));
+    for (let t = 0; t < T; t++) {
+      for (let u = 0; u <= U; u++) {
+        if (t === 0 && u === 0) { cur[0] = 0; continue; }
+        let v = -1e9;
+        if (t > 0) v = prev[u] + G[u][(t - 1) * V];
+        if (u > 0) v = lae(v, cur[u - 1] + G[u - 1][t * V + y[u - 1]]);
+        cur[u] = v;
+      }
+      [prev, cur] = [cur, prev];
+    }
+    return prev[U] + G[U][(T - 1) * V];
+  }
+  async function greedy(E, T) {
+    let ctx = [0, 0]; const out = [], cache = new Map();
+    for (let t = 0; t < T; t++) {
+      const key = ctx.join(",");
+      if (!cache.has(key)) await grid(E, T, [ctx], cache);
+      const g = cache.get(key), V = cache.V; let best = 0, bv = -1e9;
+      for (let k = 0; k < V; k++) if (g[t * V + k] > bv) { bv = g[t * V + k]; best = k; }
+      if (best !== 0) { out.push(ITOK[best]); ctx = [ctx[1], best]; }
+    }
+    return out;
+  }
+  return { init, encode, grid, seqLogp, greedy, ctxOf, setShapes: s => SHAPES = s, MARGIN, tok: () => TOK };
+})();
+
+
+const ASR_TOK = {"<blk>":0,"<sos/eos>":1,"<unk>":2,"AA0":3,"AA1":4,"AA2":5,"AE0":6,"AE1":7,"AE2":8,"AH0":9,"AH1":10,"AH2":11,"AO0":12,"AO1":13,"AO2":14,"AW0":15,"AW1":16,"AW2":17,"AY0":18,"AY1":19,"AY2":20,"B":21,"CH":22,"D":23,"DH":24,"EH0":25,"EH1":26,"EH2":27,"ER0":28,"ER1":29,"ER2":30,"EY0":31,"EY1":32,"EY2":33,"F":34,"G":35,"HH":36,"IH0":37,"IH1":38,"IH2":39,"IY0":40,"IY1":41,"IY2":42,"JH":43,"K":44,"L":45,"M":46,"N":47,"NG":48,"OW0":49,"OW1":50,"OW2":51,"OY0":52,"OY1":53,"OY2":54,"P":55,"R":56,"S":57,"SH":58,"T":59,"TH":60,"UH0":61,"UH1":62,"UH2":63,"UW0":64,"UW1":65,"UW2":66,"V":67,"W":68,"Y":69,"Z":70,"ZH":71,"a":72,"ai":73,"an":74,"ang":75,"ao":76,"b":77,"c":78,"ch":79,"d":80,"e":81,"ei":82,"en":83,"eng":84,"er":85,"f":86,"g":87,"h":88,"hm":89,"i":90,"ia":91,"ian":92,"iang":93,"iao":94,"ie":95,"in":96,"ing":97,"iu":98,"ià":99,"iàn":100,"iàng":101,"iào":102,"iá":103,"ián":104,"iáng":105,"iáo":106,"iè":107,"ié":108,"iòng":109,"ióng":110,"iù":111,"iú":112,"iā":113,"iān":114,"iāng":115,"iāo":116,"iē":117,"iě":118,"iōng":119,"iū":120,"iǎ":121,"iǎn":122,"iǎng":123,"iǎo":124,"iǒng":125,"iǔ":126,"j":127,"k":128,"l":129,"m":130,"n":131,"o":132,"ong":133,"ou":134,"p":135,"q":136,"r":137,"s":138,"sh":139,"t":140,"u":141,"ua":142,"uai":143,"uan":144,"uang":145,"ue":146,"ui":147,"un":148,"uo":149,"uà":150,"uài":151,"uàn":152,"uàng":153,"uá":154,"uái":155,"uán":156,"uáng":157,"uè":158,"ué":159,"uì":160,"uí":161,"uò":162,"uó":163,"uā":164,"uāi":165,"uān":166,"uāng":167,"uē":168,"uě":169,"uī":170,"uō":171,"uǎ":172,"uǎi":173,"uǎn":174,"uǎng":175,"uǐ":176,"uǒ":177,"w":178,"x":179,"y":180,"z":181,"zh":182,"à":183,"ài":184,"àn":185,"àng":186,"ào":187,"á":188,"ái":189,"án":190,"áng":191,"áo":192,"è":193,"èi":194,"èn":195,"èng":196,"èr":197,"é":198,"éi":199,"én":200,"éng":201,"ér":202,"ì":203,"ìn":204,"ìng":205,"í":206,"ín":207,"íng":208,"ò":209,"òng":210,"òu":211,"ó":212,"óng":213,"óu":214,"ù":215,"ùn":216,"ú":217,"ún":218,"üè":219,"üě":220,"ā":221,"āi":222,"ān":223,"āng":224,"āo":225,"ē":226,"ēi":227,"ēn":228,"ēng":229,"ě":230,"ěi":231,"ěn":232,"ěng":233,"ěr":234,"ī":235,"īn":236,"īng":237,"ń":238,"ň":239,"ō":240,"ōng":241,"ōu":242,"ū":243,"ūn":244,"ǎ":245,"ǎi":246,"ǎn":247,"ǎng":248,"ǎo":249,"ǐ":250,"ǐn":251,"ǐng":252,"ǒ":253,"ǒng":254,"ǒu":255,"ǔ":256,"ǔn":257,"ǘ":258,"ǚ":259,"ǜ":260,"ǹ":261,"ḿ":262};
+const ASR_SHAPES = [["cached_key_0",[64,1,128],false],["cached_nonlin_attn_0",[1,1,64,96],false],["cached_val1_0",[64,1,48],false],["cached_val2_0",[64,1,48],false],["cached_conv1_0",[1,128,7],false],["cached_conv2_0",[1,128,7],false],["cached_key_1",[32,1,128],false],["cached_nonlin_attn_1",[1,1,32,96],false],["cached_val1_1",[32,1,48],false],["cached_val2_1",[32,1,48],false],["cached_conv1_1",[1,128,7],false],["cached_conv2_1",[1,128,7],false],["cached_key_2",[16,1,128],false],["cached_nonlin_attn_2",[1,1,16,96],false],["cached_val1_2",[16,1,48],false],["cached_val2_2",[16,1,48],false],["cached_conv1_2",[1,128,7],false],["cached_conv2_2",[1,128,7],false],["cached_key_3",[8,1,256],false],["cached_nonlin_attn_3",[1,1,8,96],false],["cached_val1_3",[8,1,96],false],["cached_val2_3",[8,1,96],false],["cached_conv1_3",[1,128,7],false],["cached_conv2_3",[1,128,7],false],["cached_key_4",[16,1,128],false],["cached_nonlin_attn_4",[1,1,16,96],false],["cached_val1_4",[16,1,48],false],["cached_val2_4",[16,1,48],false],["cached_conv1_4",[1,128,7],false],["cached_conv2_4",[1,128,7],false],["cached_key_5",[32,1,128],false],["cached_nonlin_attn_5",[1,1,32,96],false],["cached_val1_5",[32,1,48],false],["cached_val2_5",[32,1,48],false],["cached_conv1_5",[1,128,7],false],["cached_conv2_5",[1,128,7],false],["embed_states",[1,128,3,19],false],["processed_lens",[1],true]];
+const VALID_SYL = new Set(["a","ai","an","ang","ao","ba","bai","ban","bang","bao","bei","ben","beng","bi","bian","biang","biao","bie","bin","bing","bo","bong","bu","ca","cai","can","cang","cao","ce","cei","cen","ceng","cha","chai","chan","chang","chao","che","chen","cheng","chi","chong","chou","chu","chua","chuai","chuan","chuang","chui","chun","chuo","ci","cong","cou","cu","cuan","cui","cun","cuo","da","dai","dan","dang","dao","de","dei","den","deng","di","dia","dian","diao","die","din","ding","diu","dong","dou","du","duan","dui","dun","duo","e","ei","en","eng","er","fa","fan","fang","fei","fen","feng","fiao","fo","fou","fu","ga","gai","gan","gang","gao","ge","gei","gen","geng","gong","gou","gu","gua","guai","guan","guang","gui","gun","guo","ha","hai","han","hang","hao","he","hei","hen","heng","hong","hou","hu","hua","huai","huan","huang","hui","hun","huo","ji","jia","jian","jiang","jiao","jie","jin","jing","jiong","jiu","ju","juan","jue","jun","ka","kai","kan","kang","kao","ke","kei","ken","keng","kong","kou","ku","kua","kuai","kuan","kuang","kui","kun","kuo","la","lai","lan","lang","lao","le","lei","len","leng","li","lia","lian","liang","liao","lie","lin","ling","liu","lo","long","lou","lu","luan","lun","luo","lv","lve","ma","mai","man","mang","mao","me","mei","men","meng","mi","mian","miao","mie","min","ming","miu","mo","mou","mu","na","nai","nan","nang","nao","ne","nei","nen","neng","ni","nia","nian","niang","niao","nie","nin","ning","niu","nong","nou","nu","nuan","nun","nuo","nv","nve","o","ou","pa","pai","pan","pang","pao","pei","pen","peng","pi","pian","piao","pie","pin","ping","po","pou","pu","qi","qia","qian","qiang","qiao","qie","qin","qing","qiong","qiu","qu","quan","que","qun","ran","rang","rao","re","ren","reng","ri","rong","rou","ru","rua","ruan","rui","run","ruo","sa","sai","san","sang","sao","se","sen","seng","sha","shai","shan","shang","shao","she","shei","shen","sheng","shi","shou","shu","shua","shuai","shuan","shuang","shui","shun","shuo","si","song","sou","su","suan","sui","sun","suo","ta","tai","tan","tang","tao","te","tei","teng","ti","tian","tiao","tie","ting","tong","tou","tu","tuan","tui","tun","tuo","wa","wai","wan","wang","wei","wen","weng","wo","wong","wu","xi","xia","xian","xiang","xiao","xie","xin","xing","xiong","xiu","xu","xuan","xue","xun","ya","yan","yang","yao","ye","yi","yin","ying","yo","yong","you","yu","yuan","yue","yun","za","zai","zan","zang","zao","ze","zei","zen","zeng","zha","zhai","zhan","zhang","zhao","zhe","zhei","zhen","zheng","zhi","zhong","zhou","zhu","zhua","zhuai","zhuan","zhuang","zhui","zhun","zhuo","zi","zong","zou","zu","zuan","zui","zun","zuo"]);
+const PRON = (() => {
+  const INI = ["zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w"];
+  const CONF = { zh: ["z", "j", "ch"], ch: ["c", "q", "zh"], sh: ["s", "x", "r"], z: ["zh", "c", "j"], c: ["ch", "z", "q"], s: ["sh", "x", "c"], j: ["zh", "q", "z"], q: ["ch", "j", "c"], x: ["sh", "s", "q"], b: ["p", "d", "m"], p: ["b", "t", "f"], d: ["t", "b", "n"], t: ["d", "p", "k"], g: ["k", "d", "h"], k: ["g", "t", "h"], n: ["l", "m", "d"], l: ["n", "r", "d"], r: ["l", "sh", "y"], h: ["f", "k", "g"], f: ["h", "p", "b"], m: ["n", "b"] };
+  const FCONF = { an: ["ang", "en"], ang: ["an", "eng"], en: ["eng", "an"], eng: ["en", "ang", "ong"], in: ["ing", "ian"], ing: ["in", "ian"], ian: ["iang", "in"], iang: ["ian", "ing"], uan: ["uang", "un"], uang: ["uan"], ong: ["eng", "un"], ou: ["uo", "ao"], uo: ["ou", "o"], ao: ["ou", "a"], ai: ["ei", "an"], ei: ["ai", "en"], e: ["a", "o", "ei"], i: ["u", "v", "ei"], u: ["v", "i", "ou"], v: ["u", "i"], ie: ["ve", "e"], ue: ["ie"], ve: ["ie"], ui: ["ei", "u"], iu: ["ou", "u"], a: ["e", "ai"], o: ["e", "ou"], ia: ["a", "ie"], iao: ["ao", "ia"], un: ["en", "ong"], vn: ["in", "un"], uai: ["ai"], ua: ["a"], iong: ["ong"] };
+  const MARK = { a: "āáǎà", e: "ēéěè", i: "īíǐì", o: "ōóǒò", u: "ūúǔù", "ü": "ǖǘǚǜ" };
+  const mk = (fin, t) => { if (!t || t === 5) return fin; for (const v of "ae") if (fin.includes(v)) return fin.replace(v, MARK[v][t - 1]); if (fin.includes("ou")) return fin.replace("o", MARK.o[t - 1]); for (let i = fin.length - 1; i >= 0; i--) if (MARK[fin[i]]) return fin.slice(0, i) + MARK[fin[i]][t - 1] + fin.slice(i + 1); return fin; };
+  function parse(s) {
+    s = s.toLowerCase().replace(/u:|ü/g, "v");
+    const m = s.match(/^([a-zv]+?)([0-5])?$/); if (!m) return null;
+    let b = m[1], t = +(m[2] || 5), er = false;
+    if (b.length > 2 && b.endsWith("r") && b !== "er") { b = b.slice(0, -1); er = true; }
+    const ini = INI.find(i => b.startsWith(i) && b.length > i.length) || "";
+    return { ini, fin: b.slice(ini.length), t, er, base: b };
+  }
+  function toks(p) { // -> liste de jetons du modèle
+    let fin = p.fin;
+    if (/^[jqxy]$/.test(p.ini) && fin.startsWith("v")) fin = "u" + fin.slice(1);
+    fin = fin.replace(/v/g, "ü");
+    const out = (p.ini ? [p.ini] : []).concat(mk(fin, p.t)); if (p.er) out.push("er");
+    return out.every(x => ASR_TOK[x] != null) ? out.map(x => ASR_TOK[x]) : null;
+  }
+  const sylOf = (ini, fin, t, er) => ({ ini, fin, t, er, base: ini + fin });
+  const ITOKN = Object.fromEntries(Object.entries(ASR_TOK).map(([k, v]) => [v, k]));
+  const toneOfMark = x => { const d = x.normalize("NFD"); return d.includes("\u0304") ? 1 : d.includes("\u0301") ? 2 : d.includes("\u030c") ? 3 : d.includes("\u0300") ? 4 : 5; };
+  let state = "idle", loading = null;
+  function load() {
+    if (loading) return loading;
+    state = "loading";
+    loading = new Promise((res, rej) => {
+      const go = () => { try { ort.env.wasm.wasmPaths = new URL("asr/", location.href).href; ort.env.wasm.numThreads = 1; ort.env.logLevel = "error"; KWS.setShapes(ASR_SHAPES); KWS.init(ort, "asr/", ASR_TOK).then(() => { state = "ready"; res(true); }, e => { state = "failed"; rej(e); }); } catch (e) { state = "failed"; rej(e); } };
+      if (window.ort) return go();
+      const sc = document.createElement("script"); sc.src = "asr/ort.wasm.min.js"; sc.onload = go; sc.onerror = e => { state = "failed"; rej(e); }; document.head.appendChild(sc);
+    });
+    return loading;
+  }
+  async function to16k(buf) {
+    const n = Math.ceil(buf.duration * 16000), oc = new OfflineAudioContext(1, n, 16000), s = oc.createBufferSource();
+    s.buffer = buf; s.connect(oc.destination); s.start(); const r = await oc.startRendering(); return r.getChannelData(0).slice();
+  }
+  function prep(x) { // coupe les silences, normalise le volume, ajoute 0,3 s de marge
+    const W = 320, en = []; for (let i = 0; i + W <= x.length; i += W) { let s = 0; for (let j = i; j < i + W; j++) s += x[j] * x[j]; en.push(Math.sqrt(s / W)); }
+    const mx = Math.max(...en, 1e-9), th = Math.max(mx * 0.06, 0.003);
+    let a = en.findIndex(v => v > th), b = en.length - 1 - [...en].reverse().findIndex(v => v > th);
+    if (a < 0) return null;
+    a = Math.max(0, a - 6); b = Math.min(en.length - 1, b + 8);
+    const seg = x.slice(a * W, (b + 1) * W); let r = 0; for (const v of seg) r += v * v; r = Math.sqrt(r / seg.length);
+    const g = Math.min(20, 0.08 / Math.max(r, 1e-6)), out = new Float32Array(seg.length + 9600);
+    for (let i = 0; i < seg.length; i++) out[4800 + i] = Math.max(-1, Math.min(1, seg[i] * g));
+    return { x: out, peak: mx, dur: seg.length / 16000 };
+  }
+  async function assess(buf, syls, opt = {}) {
+    await load();
+    const raw = await to16k(buf), p = prep(raw);
+    if (!p || p.peak < 0.004) return { silent: true };
+    const F = FB.compute(p.x), { E, T } = await KWS.encode(F.data, F.frames);
+    let P = syls.map(parse);
+    const seqOf = arr => { const t = arr.map(toks); return t.some(z => !z) ? null : t.flat(); };
+    if (!seqOf(P)) return { unsupported: true };
+    // ton neutre : selon les dictionnaires, la syllabe garde parfois son ton d'origine (多少 duōshao / duōshǎo) → on prend la variante la plus proche
+    const neutral = P.map((s, i) => s.t === 5 ? i : -1).filter(i => i >= 0);
+    if (neutral.length) {
+      const nc = new Map(), vars = [];
+      neutral.forEach(i => [1, 2, 3, 4].forEach(t => { const arr = P.slice(); arr[i] = sylOf(P[i].ini, P[i].fin, t, P[i].er); const q = seqOf(arr); if (q) vars.push({ i, t, q }); }));
+      const all = [seqOf(P), ...vars.map(v => v.q)], ctx0 = new Map();
+      all.forEach(y => { for (let u = 0; u <= y.length; u++) { const c = KWS.ctxOf(y, u); ctx0.set(c.join(","), c); } });
+      await KWS.grid(E, T, [...ctx0.values()], nc);
+      const b0 = KWS.seqLogp(T, all[0], nc), best = {};
+      vars.forEach(v => { const sc = KWS.seqLogp(T, v.q, nc); if (sc > b0 + 1 && (!best[v.i] || sc > best[v.i].sc)) best[v.i] = { sc, t: v.t }; });
+      P = P.map((s, i) => best[i] ? Object.assign(sylOf(s.ini, s.fin, best[i].t, s.er), { neutral: true }) : s);
+    }
+    const base = seqOf(P);
+    // variantes : pour chaque syllabe, autres tons / initiales / finales voisines
+    const cands = [];
+    P.forEach((s, i) => {
+      const push = (cat, alt, label) => { if (!VALID_SYL.has(alt.base)) return; const arr = P.slice(); arr[i] = alt; const q = seqOf(arr); if (q) cands.push({ i, cat, label, q }); };
+      if (s.t !== 5 && !s.neutral) [1, 2, 3, 4].filter(t => t !== s.t).forEach(t => push("tone", sylOf(s.ini, s.fin, t, s.er), t));
+      (CONF[s.ini] || []).forEach(a => push("ini", sylOf(a, s.fin, s.t, s.er), a));
+      (FCONF[s.fin] || []).forEach(f => push("fin", sylOf(s.ini, f, s.t, s.er), f));
+    });
+    const cache = new Map(), ctx = new Map();
+    [base, ...cands.map(c => c.q)].forEach(y => { for (let u = 0; u <= y.length; u++) { const c = KWS.ctxOf(y, u); ctx.set(c.join(","), c); } });
+    await KWS.grid(E, T, [...ctx.values()], cache);
+    const g = KWS.seqLogp(T, base, cache), per = g / base.length;
+    const heard = (await KWS.greedy(E, T)).join(" ");
+    const alts = cands.map(c => ({ c, v: KWS.seqLogp(T, c.q, cache) }));
+    const bestPer = Math.max(per, ...alts.map(a => a.v / a.c.q.length));
+    if (bestPer < (base.length <= 3 ? -5 : -3)) return { garbage: true, heard, per };
+    const res = P.map((s, i) => ({ s, ini: { m: 99 }, fin: { m: 99 }, tone: { m: 99 } }));
+    alts.forEach(({ c, v }) => { const d = g - v, r = res[c.i][c.cat]; if (d < r.m) { r.m = d; r.alt = c.label; } });
+    const M = opt.margin || (P.length === 1 ? 3 : KWS.MARGIN);
+    res.forEach(r => ["ini", "fin", "tone"].forEach(k => { const v = r[k]; v.st = v.m === 99 ? (k === "ini" && r.s.ini || k === "fin" ? "ok" : "na") : v.m < -M ? "bad" : v.m < 0.5 ? "meh" : "ok"; }));    // ce que le modèle entend librement : s'il est nettement plus probable que l'attendu, on aligne et on signale les sons différents
+    const H = heard ? heard.split(" ").map(t => ASR_TOK[t]).filter(x => x != null) : [];
+    if (H.length) {
+      const hc = new Map(), cx = new Map(); for (let u = 0; u <= H.length; u++) { const c = KWS.ctxOf(H, u); cx.set(c.join(","), c); }
+      await KWS.grid(E, T, [...cx.values()], hc);
+      const gh = KWS.seqLogp(T, H, hc);
+      const nFin = arr => arr.filter(t => !INI.includes(ITOKN[t]) && ITOKN[t] !== "er").length;
+      if (gh - g > M + 1 && nFin(H) === nFin(base)) {
+        const lab = [], plain = t => String(ITOKN[t] || "");
+        P.forEach((s, i) => { const tk = toks(s); tk.forEach((t, j) => lab.push({ i, cat: j === 0 && s.ini ? "ini" : "fin", t })); });
+        const n = lab.length, m = H.length, Dm = [...Array(n + 1)].map((_, i) => [...Array(m + 1)].map((_, j) => i + j));
+        for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) Dm[i][j] = Math.min(Dm[i - 1][j] + 1, Dm[i][j - 1] + 1, Dm[i - 1][j - 1] + (lab[i - 1].t === H[j - 1] ? 0 : 1));
+        let i = n, j = m; const subs = [];
+        while (i > 0 && j > 0) { if (Dm[i][j] === Dm[i - 1][j - 1] + (lab[i - 1].t === H[j - 1] ? 0 : 1)) { if (lab[i - 1].t !== H[j - 1]) subs.push([lab[i - 1], H[j - 1]]); i--; j--; } else if (Dm[i][j] === Dm[i - 1][j] + 1) { subs.push([lab[i - 1], null]); i--; } else j--; }
+        subs.forEach(([l, h]) => { const r = res[l.i]; const hs = h == null ? "—" : plain(h);
+          if (l.cat === "ini") { if (r.ini.st !== "bad") { r.ini.st = "bad"; r.ini.alt = hs; } }
+          else { const strip = x => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace("ü", "v"); const et = toks(r.s).slice(-1)[0];
+            if (h != null && strip(hs) === strip(plain(et))) { if (r.tone.st !== "bad") { r.tone.st = "bad"; r.tone.alt = toneOfMark(hs); } }
+            else if (r.fin.st !== "bad") { r.fin.st = "bad"; r.fin.alt = h == null ? "—" : strip(hs); } } });
+      }
+    }
+    const pts = { ok: 1, meh: 0.6, bad: 0, na: null }, W8 = { ini: 0.3, fin: 0.3, tone: 0.4 };
+    res.forEach(r => { let s = 0, w = 0; ["ini", "fin", "tone"].forEach(k => { const v = pts[r[k].st]; if (v != null) { s += v * W8[k]; w += W8[k]; } }); r.score = w ? s / w : 1; });
+    const score = Math.round(100 * res.reduce((a, r) => a + r.score, 0) / res.length);
+    return { res, score, heard, per };
+  }
+  return { load, assess, parse, mk, state: () => state };
+})();
+/* ---------- Conseils de prononciation ---------- */
+const ASP = { p: "b", t: "d", k: "g", q: "j", ch: "zh", c: "z" }, UNASP = Object.fromEntries(Object.entries(ASP).map(([a, b]) => [b, a]));
+const RETRO = ["zh", "ch", "sh", "r"], DENT = ["z", "c", "s"], PALAT = ["j", "q", "x"];
+function descIni(e) {
+  if (RETRO.includes(e) && e !== "r") return `« ${e} » est <b>rétroflexe</b> : recourbe la pointe de la langue vers le haut, juste derrière la gencive du haut, sans toucher les dents. Lèvres neutres.${e === "ch" ? " Avec un souffle d'air." : ""}`;
+  if (DENT.includes(e)) return `« ${e} » se fait <b>langue en avant</b>, pointe contre les dents du bas, lèvres étirées. ${e === "z" ? "z ≈ « dz » doux, sans souffle." : e === "c" ? "c ≈ « ts » avec un souffle d'air." : "s comme en français."}`;
+  if (PALAT.includes(e)) return `« ${e} » : langue <b>à plat contre le palais</b>, lèvres étirées en sourire. ${e === "j" ? "j ≈ « dji » très doux." : e === "q" ? "q ≈ « tchi » avec un souffle." : "x ≈ un « chi » léger."}`;
+  if (ASP[e]) return `« ${e} » est <b>soufflé</b> : une bouffée d'air doit sortir. Mets la main devant la bouche : tu dois la sentir.`;
+  if (UNASP[e]) return `« ${e} » n'est <b>pas soufflé</b> et la voix ne vibre pas encore : un « ${e === "b" ? "p" : e === "d" ? "t" : e === "g" ? "k" : e} » français très doux.`;
+  if (e === "r") return `Le « r » chinois : langue recourbée comme pour « sh », mais la voix vibre, un peu comme le « j » de « jour » dit langue en arrière.`;
+  if (e === "h") return `Le « h » chinois <b>frotte au fond de la gorge</b>, comme la jota espagnole.`;
+  if (e === "n" || e === "l") return `« n » passe par le nez ; « l » laisse passer l'air sur les côtés de la langue.`;
+  return `Écoute bien le modèle et imite la position de la bouche pour « ${e} ».`;
+}
+function tipIni(e, h) {
+  if (!h) return descIni(e);
+  if (h === "—") return `Je n'ai pas entendu la consonne « ${e} » au début de la syllabe : articule-la nettement. ${descIni(e)}`;
+  if (ASP[e] === h) return `« ${e} » est <b>soufflé</b> : une bouffée d'air doit sortir, comme pour éteindre une bougie. Mets la main devant la bouche pour la sentir. Tu as fait « ${h} », sans souffle.`;
+  if (UNASP[e] === h) return `« ${e} » n'est <b>pas soufflé</b> : aucune bouffée d'air, et la voix ne vibre pas encore. C'est un « ${e === "b" ? "p" : e === "d" ? "t" : e === "g" ? "k" : e} » français très doux. Tu as soufflé un « ${h} ».`;
+  if (RETRO.includes(e) && (DENT.includes(h) || PALAT.includes(h))) return `« ${e} » est <b>rétroflexe</b> : recourbe la pointe de la langue vers le haut, juste derrière la gencive du haut, sans toucher les dents. Lèvres neutres, pas de sourire. Tu as mis la langue trop en avant (« ${h} »).`;
+  if (DENT.includes(e) && RETRO.includes(h)) return `« ${e} » se fait <b>langue en avant</b> : pointe contre les dents du bas, lèvres étirées. Ne recourbe pas la langue (ça donne « ${h} »). ${e === "z" ? "z ≈ « dz » de « adze »." : e === "c" ? "c ≈ « ts » de « tsar », avec un souffle." : "s comme en français."}`;
+  if (PALAT.includes(e)) return `« ${e} » : langue <b>à plat contre le palais</b>, lèvres étirées en sourire. ${e === "j" ? "j ≈ « dji » très doux." : e === "q" ? "q ≈ « tchi » avec un souffle." : "x ≈ un « chi » léger, entre « s » et « ch »."} Tu as fait « ${h} ».`;
+  if ((RETRO.includes(e) || DENT.includes(e)) && PALAT.includes(h)) return `N'étire pas les lèvres et ne colle pas la langue au palais : « ${e} » se fait avec la pointe de la langue ${RETRO.includes(e) ? "recourbée vers le haut" : "contre les dents du bas"}.`;
+  if (e === "r") return `Le « r » chinois n'est pas le « r » français : langue recourbée comme pour « sh », mais la voix vibre, un peu comme le « j » de « jour » dit langue en arrière.`;
+  if (e === "h") return `Le « h » chinois <b>frotte au fond de la gorge</b>, comme la jota espagnole ou le « ch » de « Bach ». Ce n'est ni un h muet ni un « r ».`;
+  if ((e === "n" && h === "l") || (e === "l" && h === "n")) return `« n » passe par le nez (la langue bloque la bouche) ; « l » laisse passer l'air sur les côtés de la langue. Ici il faut « ${e} ».`;
+  if (e === "f") return `« f » : dents du haut posées sur la lèvre du bas, comme en français.`;
+  return `Écoute bien le début du mot dans le modèle : c'est « ${e} », pas « ${h} ».`;
+}
+function tipFin(e, h, ini) {
+  if (!h) { const d = { an: "« -an » finit par un <b>n</b> : la pointe de la langue touche les dents du haut à la fin.", en: "« -en » finit par un <b>n</b>, langue contre les dents du haut.", in: "« -in » finit par un <b>n</b>, langue contre les dents du haut.", ang: "« -ang » finit par <b>ng</b> : bouche ouverte, l'arrière de la langue se relève, comme dans « parking ».", eng: "« -eng » finit par <b>ng</b>, au fond de la bouche.", ing: "« -ing » finit par <b>ng</b>, au fond de la bouche, comme dans « parking ».", v: "« ü » = le « u » français de « lune » : dis « i » puis arrondis les lèvres.", u: "« u » chinois = « ou » français, lèvres arrondies.", e: "Le « e » chinois : un « eu » qui vient de la gorge, lèvres neutres." }[e]; return d || `Écoute bien la voyelle « ${e.replace("v", "ü")} » du modèle.`; }
+  if (h === "—") return `Je n'ai pas bien entendu la voyelle « ${e.replace("v", "ü")} » : tiens-la plus longtemps.`;
+  const nasal = { an: "ang", en: "eng", in: "ing", ian: "iang", uan: "uang" }, rn = Object.fromEntries(Object.entries(nasal).map(([a, b]) => [b, a]));
+  if (nasal[e] === h) return `« -${e} » finit par un <b>n</b> : la pointe de la langue touche les dents du haut à la fin. Tu as fait « -ng » (son qui reste au fond de la gorge).`;
+  if (rn[e] === h) return `« -${e} » finit par <b>ng</b> : la bouche reste ouverte, l'arrière de la langue se relève, comme dans « parking ». Tu as fermé sur un « n ».`;
+  if (e === "v" || (PALAT.includes(ini) || ini === "y") && e.startsWith("u")) return `Ici c'est un <b>ü</b> (le « u » français de « lune ») : dis « i », puis arrondis les lèvres sans bouger la langue. Après j, q, x et y, ce son s'écrit « u ».`;
+  if (e === "u" && h === "v") return `« u » chinois = <b>« ou »</b> français, lèvres bien arrondies et avancées. Pas le « u » de « lune ».`;
+  if (e === "i" && [...RETRO, ...DENT].includes(ini)) return `Après ${ini}, le « i » ne se prononce <b>pas « i »</b> : c'est un bourdonnement qui prolonge la consonne, langue immobile.`;
+  if (e === "e") return `Le « e » chinois : bouche entrouverte, lèvres neutres, un <b>« eu » qui vient de la gorge</b>. Ni « é », ni « o ».`;
+  if (["ou", "uo", "ao"].includes(e)) return { ou: "« ou » = « o » qui glisse vers « ou » (comme « oh » anglais : « go »).", uo: "« uo » = « ou-o » : commence lèvres arrondies.", ao: "« ao » = « a » qui glisse vers « o » (comme « aou »)." }[e];
+  if (e === "ai" || e === "ei") return e === "ai" ? "« ai » ≈ « aïe »." : "« ei » ≈ « eille » de « bouteille ».";
+  if (e === "ian") return `« ian » se dit <b>« iène »</b> (comme « yen »), pas « iane ».`;
+  if (e === "iu") return `« iu » se dit « i-ou » (comme « you » anglais).`;
+  if (e === "ui") return `« ui » se dit « ouéi ».`;
+  if (e === "un") return `« un » se dit « ouen ».`;
+  return `Écoute la voyelle du modèle : « ${e.replace("v", "ü")} », pas « ${String(h).replace("v", "ü")} ».`;
+}
+function tipTone(e, h) {
+  const base = { 1: "Le <b>ton 1</b> reste <b>haut et plat</b> jusqu'au bout, comme une note chantée tenue.", 2: "Le <b>ton 2 monte</b> franchement, du milieu vers le haut, comme une question étonnée : « Hein ? ».", 3: "Le <b>ton 3 descend dans le grave</b> (voix un peu grinçante), puis remonte à peine. Devant un autre ton 3, il se dit comme un ton 2.", 4: "Le <b>ton 4 tombe</b> vite et net, du haut vers le bas, comme un ordre sec : « Non ! »." }[e];
+  const why = { "2-3": "Tu es d'abord descendu dans le grave : pars plus haut et monte tout de suite.", "3-2": "Tu es monté trop vite : descends d'abord, reste dans le grave.", "1-4": "Ta voix est retombée : garde-la en haut.", "4-1": "Ta voix est restée plate : fais-la tomber franchement.", "1-2": "Ta voix est montée : reste à la même hauteur.", "2-1": "Ta voix est restée plate : fais-la monter.", "3-4": "Tu es parti de haut : pars bas, dans le grave.", "4-3": "Pars plus haut, et tombe sans remonter." }[e + "-" + h] || "";
+  return base + " " + why;
+}
+/* ---------- Statistiques et points faibles ---------- */
+function pronTrack(res) {
+  S.pron = S.pron || { ini: {}, fin: {}, tone: {} };
+  res.forEach(r => ["ini", "fin", "tone"].forEach(k => {
+    const st = r[k].st; if (st === "na") return;
+    const key = k === "ini" ? r.s.ini : k === "fin" ? r.s.fin : r.s.t; if (!key) return;
+    const o = S.pron[k][key] = S.pron[k][key] || [0, 0]; o[1]++; o[0] += st === "ok" ? 1 : st === "meh" ? 0.5 : 0;
+  }));
+}
+const FEAT_NAME = (k, v) => k === "tone" ? `le ton ${v}` : k === "ini" ? `la consonne « ${v} »` : `la finale « ${String(v).replace("v", "ü")} »`;
+function weakFeats() {
+  const out = []; const P = S.pron || {};
+  ["ini", "fin", "tone"].forEach(k => Object.entries(P[k] || {}).forEach(([v, [ok, n]]) => { if (n >= 3 && ok / n < 0.8) out.push({ k, v, rate: ok / n, n }); }));
+  return out.sort((a, b) => a.rate - b.rate);
+}
+function wordsWith(f, n = 6) {
+  const has = w => W(w).py.split(" ").some(s => { const p = PRON.parse(s); return p && (f.k === "ini" ? p.ini === f.v : f.k === "fin" ? p.fin === f.v : String(p.t) === String(f.v)); });
+  const pool = Object.keys(D.dict).filter(w => D.dict[w].core && D.recipe[w] === "w" && W(w).py && has(w));
+  const known = pool.filter(w => S.cards[w]);
+  return shuffle(known.length >= n ? known : [...known, ...pool.filter(w => !S.cards[w])]).slice(0, n);
+}
+function variantPy(py, f) { // pinyin modifié sur le trait travaillé, pour l'oreille
+  const sy = py.split(" "), i = sy.findIndex(s => { const p = PRON.parse(s); return p && (f.k === "ini" ? p.ini === f.v : f.k === "fin" ? p.fin === f.v : String(p.t) === String(f.v)); });
+  if (i < 0) return null; const p = PRON.parse(sy[i]);
+  const alt = f.k === "tone" ? { ...p, t: p.t === 3 ? 2 : p.t === 2 ? 3 : p.t === 1 ? 4 : 1 } : f.k === "ini" ? { ...p, ini: ({ zh: "z", ch: "c", sh: "s", z: "zh", c: "ch", s: "sh", j: "zh", q: "ch", x: "sh", p: "b", t: "d", k: "g", b: "p", d: "t", g: "k", n: "l", l: "n", r: "l", h: "f", f: "h" })[p.ini] || p.ini } : { ...p, fin: ({ an: "ang", ang: "an", en: "eng", eng: "en", in: "ing", ing: "in", v: "u", u: "v", e: "o", ou: "uo", uo: "ou", ian: "iang", iang: "ian" })[p.fin] || p.fin };
+  if (alt.ini === p.ini && alt.fin === p.fin && alt.t === p.t) return null;
+  sy[i] = alt.ini + alt.fin + alt.t; return sy.join(" ");
+}
+function rPairQ(ex, b) {
+  const play = () => playWord(ex.hz);
+  b.innerHTML = `<div class="q">Lequel entends-tu ?</div><button class="spk" id="rep">🔊</button><div class="small mute" style="text-align:center">Écoute bien ${FEAT_NAME(ex.f.k, ex.f.v)}.</div>
+   <div class="opts" style="margin-top:auto">${ex.opts.map((o, j) => `<button class="opt" data-i="${j}"><span style="font-size:24px">${pyHtml(o)}</span></button>`).join("")}</div>`;
+  $("#rep").onclick = play; setTimeout(play, 250);
+  $$(".opt", b).forEach(x => x.onclick = () => { const v = ex.opts[+x.dataset.i], ok = v === ex.ans; feedback(ok, ex, { html: `${hzHtml(ex.hz, W(ex.hz).py)} — ${esc(W(ex.hz).fr)}` }); });
+}
+function pronDrill(f) {
+  const ws = wordsWith(f, 6); if (!ws.length) return toast("Pas encore de mots pour ce son.");
+  const tip = f.k === "tone" ? tipTone(+f.v, "") + " Astuce : accompagne le ton d'un geste de la main (plat, monte, creux, tombe) et exagère-le au début." : f.k === "ini" ? tipIni(f.v, "") : tipFin(f.v, "", "");
+  const q = [{ type: "theory", c: { h: `Travailler ${FEAT_NAME(f.k, f.v)}`, p: tip + `<br><br>D'abord l'oreille : distingue le bon son de son voisin. Ensuite la bouche : dis chaque mot, l'appli vérifie ce son précis.` } }];
+  ws.forEach(w => { const v = variantPy(W(w).py, f); if (v) q.push({ type: "pairq", hz: w, f, ans: W(w).py, opts: shuffle([W(w).py, v]) }); });
+  ws.forEach(w => q.push({ type: "speak", hz: w, focus: f }));
+  startSession({ kind: "practice", title: "Prononciation", queue: q });
+}
+function pronCard() {
+  const P = S.pron, wk = weakFeats();
+  if (!P) return `<div class="card"><h3>Ta prononciation</h3><p class="small mute">Fais quelques exercices « Dis-le à voix haute » : l'appli repère les sons que tu prononces mal et te propose un entraînement ciblé.</p></div>`;
+  const tot = ["ini", "fin", "tone"].map(k => Object.values(P[k] || {}).reduce((a, [o, n]) => [a[0] + o, a[1] + n], [0, 0]));
+  const pc = ([o, n]) => n ? Math.round(o / n * 100) + " %" : "–";
+  return `<div class="card"><h3>Ta prononciation</h3><div class="tiles"><div class="tile"><b>Consonnes</b><span>${pc(tot[0])}</span></div><div class="tile"><b>Voyelles</b><span>${pc(tot[1])}</span></div><div class="tile"><b>Tons</b><span>${pc(tot[2])}</span></div></div>
+   ${wk.length ? `<p class="small" style="margin:8px 0 4px">À travailler :</p>${wk.slice(0, 3).map(f => `<div class="row" style="justify-content:space-between;padding:4px 0"><span class="small">${FEAT_NAME(f.k, f.v)} · ${Math.round(f.rate * 100)} %</span><button class="pill" data-act="pronDrill" data-k="${f.k}" data-v="${f.v}">S'entraîner</button></div>`).join("")}` : `<p class="small mute">Aucun point faible net pour l'instant.</p>`}</div>`;
+}
+Object.assign(ACT, { pronDrill(a) { pronDrill({ k: a.dataset.k, v: a.dataset.v }); } });
+const _speakItems = speakItems;
+speakItems = function (n, prefer = []) {
+  const wk = weakFeats().slice(0, 2), extra = wk.flatMap(f => wordsWith(f, 2));
+  const out = _speakItems(n, [...extra, ...prefer]);
+  // remplace les syllables nues par des mots courts enregistrés (le moteur juge mieux de vrais mots)
+  const pool = shuffle(Object.keys(D.dict).filter(w => D.dict[w].core && D.recipe[w] === "w" && [...w].length <= 2 && !out.some(o => o.hz === w)));
+  return out.map(o => o.syl && pool.length ? { type: "speak", hz: pool.pop() } : o);
+};
+
+/* ---------- Exercice « Dis-le à voix haute » avec le moteur ---------- */
+const rSpeakPitch = rSpeak;
+rSpeak = function (ex, b) {
+  if (ex.calib || PRON.state() === "failed") return rSpeakPitch(ex, b);
+  const py = ex.hz ? W(ex.hz).py : ex.syl, sylls = py.split(" ");
+  const label = ex.hz ? wordHtml(ex.hz) : `<span class="t${toneOf(ex.syl)}">${mark(ex.syl)}</span>`;
+  const playNative = (rate = 1) => ex.hz ? playParts(wordParts(ex.hz), 0.06, rate) : playParts(["s:" + ex.syl], 0.06, rate);
+  b.innerHTML = `<div class="q">Dis-le à voix haute 🎙️</div><div class="big" style="font-size:${ex.hz ? 72 : 60}px">${label}</div>${ex.hz ? `<div class="py">${pyHtml(py)}</div><div class="fr">${esc(W(ex.hz).fr)}</div>` : `<div class="fr">${TONE_NAMES[toneOf(ex.syl)]}</div>`}
+   ${ex.focus ? `<p class="small" style="text-align:center;margin:4px 0">Attention à ${FEAT_NAME(ex.focus.k, ex.focus.v)}.</p>` : ""}
+   <div class="row" style="justify-content:center;margin:10px 0"><button class="pill" id="nat">🔊 Modèle</button><button class="pill" id="slow">🐢 Lentement</button><button class="pill" id="me" style="display:none">▶︎ Ma voix</button></div>
+   <canvas id="cv" width="640" height="200" style="width:100%;height:96px;border:2px solid var(--line);border-radius:14px"></canvas>
+   <div class="small mute" style="text-align:center;margin-top:2px"><span style="color:#1cb0f6">━ natif</span> &nbsp; <span style="color:#58cc02">━ toi</span> &nbsp;(hauteur de la voix)</div>
+   <div id="res" style="min-height:54px;margin-top:8px"></div><div id="recz"></div>`;
+  $("#nat").onclick = () => playNative(); $("#slow").onclick = () => playNative(0.75); setTimeout(playNative, 250);
+  PRON.load().catch(() => {});
+  let natC = null, userBuf = null;
+  decode(ex.hz ? (D.recipe[ex.hz] === "w" ? "w:" + ex.hz : null) : "s:" + ex.syl).then(nb => { if (nb) { const c = contour(nb); natC = c && c.c; drawCurves($("#cv"), natC, null); } });
+  $("#me").onclick = () => { if (!userBuf) return; stopAudio(); const s = ac().createBufferSource(); s.buffer = userBuf; s.connect(AC.destination); s.start(); curSrc = [s]; };
+  const done = ok => { foot(`<div class="row"><button class="btn ghost" id="again" style="flex:1">Réessayer</button><button class="btn" id="cont" style="flex:1">Continuer</button></div>`); $("#again").onclick = showRec; $("#cont").onclick = () => { if (ok) SES.right++; else SES.wrong++; next(); }; };
+  const analyse = async buf => {
+    userBuf = buf; $("#me").style.display = "";
+    const con = contourFromFrames(frames(buf), 60); if (con) drawCurves($("#cv"), natC, con.c);
+    $("#res").innerHTML = `<div class="small mute" style="text-align:center">${PRON.state() === "ready" ? "Analyse son par son…" : "Chargement du moteur de reconnaissance (une seule fois)…"}</div>`;
+    let r;
+    try { r = await PRON.assess(buf, sylls); } catch (e) { console.error(e); return rSpeakPitch(ex, b); }
+    $("#recz").innerHTML = "";
+    if (r.silent) { $("#res").innerHTML = `<div style="text-align:center"><b style="color:var(--red)">Je n'ai rien entendu.</b><div class="small mute">Parle plus fort, près du micro.</div></div>`; return done(false); }
+    if (r.garbage || r.unsupported) { $("#res").innerHTML = `<div style="text-align:center"><b style="color:var(--red)">Je n'ai pas reconnu ce mot.</b><div class="small mute">Écoute le modèle, puis redis-le en entier, calmement.${r.heard ? `<br>J'ai entendu : ${esc(r.heard)}` : ""}</div></div>`; return done(false); }
+    // recoupement du ton avec la courbe de hauteur (classifieur calibré sur ta voix) : évite de te dire « faux » à tort
+    const Mv = typeof voiceModel === "function" ? voiceModel() : null;
+    if (Mv && r.res.length <= 2) {
+      const fr = frames(buf), segs = r.res.length === 1 ? [contourFromFrames(fr, 30)] : syllableContours(fr, r.res.length, 30);
+      r.res.forEach((x, i) => { const sg = segs && segs[i]; if (!sg || x.s.t === 5 || x.tone.st !== "bad") return; const g = tmPredict(sg.c, sg.hz, Mv, i, r.res.length); if (g && g.p && g.p[x.s.t] > 0.6) x.tone.st = "meh"; });
+      r.res.forEach(x => { let s = 0, w = 0; const pts = { ok: 1, meh: 0.6, bad: 0 }, W8 = { ini: 0.3, fin: 0.3, tone: 0.4 }; ["ini", "fin", "tone"].forEach(k => { const v = pts[x[k].st]; if (v != null) { s += v * W8[k]; w += W8[k]; } }); x.score = w ? s / w : 1; });
+      r.score = Math.round(100 * r.res.reduce((a, x) => a + x.score, 0) / r.res.length);
+    }
+    pronTrack(r.res);
+    const icon = st => st === "ok" ? "✓" : st === "meh" ? "≈" : st === "bad" ? "✗" : "";
+    const col = st => st === "ok" ? "var(--green-d)" : st === "meh" ? "var(--orange)" : "var(--red-d)";
+    const cards = r.res.map(x => {
+      const s = x.s, item = (k, lab, val) => x[k].st === "na" ? "" : `<div class="small" style="color:${col(x[k].st)}">${lab} ${val} ${icon(x[k].st)}${x[k].st === "bad" ? ` <span class="mute">(entendu : ${k === "tone" ? "ton " + x[k].alt : String(x[k].alt).replace("v", "ü")})</span>` : ""}</div>`;
+      return `<div style="flex:1;min-width:92px;padding:8px;border:2px solid ${col(x.score >= 0.95 ? "ok" : x.score >= 0.6 ? "meh" : "bad")};border-radius:14px;text-align:center"><div style="font-size:22px"><span class="t${s.t}">${PRON.mk(s.base.replace(/v/g, "ü"), s.t)}${s.er ? "r" : ""}</span></div>${item("ini", "consonne", s.ini)}${item("fin", "voyelle", s.fin.replace(/v/g, "ü"))}${s.t !== 5 && !s.neutral ? item("tone", "ton", s.t) : `<div class="small mute">ton léger</div>`}</div>`;
+    }).join("");
+    const tips = []; r.res.forEach(x => { if (x.ini.st === "bad") tips.push({ f: { k: "ini", v: x.s.ini }, t: tipIni(x.s.ini, x.ini.alt) }); if (x.fin.st === "bad") tips.push({ f: { k: "fin", v: x.s.fin }, t: tipFin(x.s.fin, x.fin.alt, x.s.ini) }); if (x.tone.st === "bad") tips.push({ f: { k: "tone", v: x.s.t }, t: tipTone(x.s.t, x.tone.alt) }); });
+    r.res.forEach(x => { if (tips.length) return; if (x.ini.st === "meh") tips.push({ f: { k: "ini", v: x.s.ini }, t: "Presque : " + tipIni(x.s.ini, x.ini.alt) }); else if (x.fin.st === "meh") tips.push({ f: { k: "fin", v: x.s.fin }, t: "Presque : " + tipFin(x.s.fin, x.fin.alt, x.s.ini) }); else if (x.tone.st === "meh") tips.push({ f: { k: "tone", v: x.s.t }, t: "Presque : " + tipTone(x.s.t, x.tone.alt) }); });
+    const sc = r.score, c = sc >= 85 ? "var(--green-d)" : sc >= 60 ? "var(--orange)" : "var(--red-d)";
+    $("#res").innerHTML = `<div style="text-align:center;font-size:28px;font-weight:900;color:${c}">${sc}/100</div>
+      <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:center;margin:6px 0">${cards}</div>
+      ${tips.length ? `<div class="note" style="margin:8px 0">${tips.slice(0, 2).map(t => `<p class="small" style="margin:4px 0">${t.t}</p>`).join("")}${tips[0] && !ex.focus ? `<button class="pill" id="drill">S'entraîner sur ce son</button>` : ""}</div>` : `<p class="small" style="text-align:center">${sc >= 85 ? "Très bonne prononciation 👏" : ""}</p>`}`;
+    if ($("#drill")) $("#drill").onclick = () => pronDrill(tips[0].f);
+    S.speak.n++; S.speak.sum += sc; save(); blip(sc >= 70); done(sc >= 70);
+  };
+  const fail = () => { $("#res").innerHTML = `<b style="color:var(--red)">Impossible de lire cet enregistrement.</b>`; };
+  const showRec = () => { foot(`<button class="btn ghost" id="skip">Passer</button>`); $("#skip").onclick = next; recorderUI($("#recz"), b2 => setTimeout(() => analyse(b2), 30), fail); };
+  showRec();
+};
 
 /* ---------- Peinture : aquarelle, pinceau, ensō (SVG générés) ---------- */
 const PAINT = (() => {
