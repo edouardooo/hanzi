@@ -2391,12 +2391,12 @@ const PRON = (() => {
   const sylOf = (ini, fin, t, er) => ({ ini, fin, t, er, base: ini + fin });
   const ITOKN = Object.fromEntries(Object.entries(ASR_TOK).map(([k, v]) => [v, k]));
   const toneOfMark = x => { const d = x.normalize("NFD"); return d.includes("\u0304") ? 1 : d.includes("\u0301") ? 2 : d.includes("\u030c") ? 3 : d.includes("\u0300") ? 4 : 5; };
-  let state = "idle", loading = null;
+  let state = "idle", loading = null; const loadModelsJson = {};
   function load() {
     if (loading) return loading;
     state = "loading";
     loading = new Promise((res, rej) => {
-      const go = () => { try { ort.env.wasm.wasmPaths = new URL("asr/", location.href).href; ort.env.wasm.numThreads = 1; ort.env.logLevel = "error"; KWS.setShapes(ASR_SHAPES); KWS.init(ort, "asr/", ASR_TOK).then(() => { state = "ready"; res(true); }, e => { state = "failed"; rej(e); }); } catch (e) { state = "failed"; rej(e); } };
+      const go = () => { try { ort.env.wasm.wasmPaths = new URL("asr/", location.href).href; ort.env.wasm.numThreads = 1; ort.env.logLevel = "error"; KWS.setShapes(ASR_SHAPES); KWS.init(ort, async n => { const r = await fetch("asr/" + n + ".onnx").catch(() => null); if (r && r.ok && !/text\/html/.test(r.headers.get("content-type") || "")) return new Uint8Array(await r.arrayBuffer()); const j = await (loadModelsJson.p = loadModelsJson.p || fetch("asr/models.json").then(x => x.json())); const bin = atob(j[n]), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }, ASR_TOK).then(() => { state = "ready"; res(true); }, e => { state = "failed"; rej(e); }); } catch (e) { state = "failed"; rej(e); } };
       if (window.ort) return go();
       const sc = document.createElement("script"); sc.src = "asr/ort.wasm.min.js"; sc.onload = go; sc.onerror = e => { state = "failed"; rej(e); }; document.head.appendChild(sc);
     });
