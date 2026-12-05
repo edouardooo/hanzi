@@ -1434,7 +1434,7 @@ async function recordLive() {
 }
 function decodeBlob(blob) { return blob.arrayBuffer().then(ab => new Promise((res, rej) => { try { ac().decodeAudioData(ab, res, rej); } catch (e) { rej(e); } })); }
 // zone d'enregistrement réutilisable : appelle onBuf(AudioBuffer)
-function recorderUI(box, onBuf, onErr) {
+function recorderUI(box, onBuf, onErr, opt = {}) {
   const fileBtns = () => {
     box.innerHTML = `<label class="btn blue" style="text-align:center">🎙️ M'enregistrer<input type="file" accept="audio/*" capture hidden id="fa"></label>
      <label class="btn ghost" style="text-align:center;font-size:13px">🎥 Vidéo selfie (si le bouton du dessus ne propose pas d'enregistrer)<input type="file" accept="video/*" capture="user" hidden id="fv"></label>
@@ -1442,7 +1442,7 @@ function recorderUI(box, onBuf, onErr) {
     ["#fa", "#fv"].forEach(id => { const inp = $(id, box); inp.onchange = () => { const f = inp.files[0]; if (f) decodeBlob(f).then(onBuf).catch(onErr); }; });
   };
   if (MIC === false) return fileBtns();
-  box.innerHTML = `<button class="btn blue" id="rec">🎙️ Appuie, parle, ré-appuie</button>`;
+  box.innerHTML = `<button class="btn blue" id="rec">${opt.label || "🎙️ Appuie, parle, ré-appuie"}</button>`;
   let live = null;
   $("#rec", box).onclick = async () => {
     const b = $("#rec", box);
@@ -1450,9 +1450,9 @@ function recorderUI(box, onBuf, onErr) {
     try {
       stopAudio(); live = await recordLive(); MIC = true;
       b.textContent = "⏹ J'ai fini"; b.classList.add("red");
-      const auto = setTimeout(() => live && live.stop(), 4000);
+      const auto = setTimeout(() => live && live.stop(), opt.max || 4000);
       const blob = await live.done; clearTimeout(auto); live = null;
-      b.textContent = "🎙️ Appuie, parle, ré-appuie"; b.classList.remove("red");
+      b.textContent = opt.label || "🎙️ Appuie, parle, ré-appuie"; b.classList.remove("red");
       decodeBlob(blob).then(onBuf).catch(onErr);
     } catch (e) { MIC = false; live = null; fileBtns(); }
   };
@@ -2653,6 +2653,96 @@ rSpeak = function (ex, b) {
   const fail = () => { $("#res").innerHTML = `<b style="color:var(--red)">Impossible de lire cet enregistrement.</b>`; };
   const showRec = () => { foot(`<button class="btn ghost" id="skip">Passer</button>`); $("#skip").onclick = next; recorderUI($("#recz"), b2 => setTimeout(() => analyse(b2), 30), fail); };
   showRec();
+};
+
+/* ---------- Jeu de rôle des scènes : l'appli écoute et corrige tes répliques ---------- */
+function lineSyllables(zh) { // répliques → syllabes attendues, groupées par mot
+  const words = zh.split(" ").filter(t => !PUNCT.test(t)).map(t => ({ hz: t, py: W(t) ? W(t).py.split(" ") : null }));
+  return words.some(w => !w.py) ? null : words;
+}
+function roleFeedback(words, r) {
+  let k = 0; const col = st => st === "ok" ? "var(--green-d)" : st === "meh" ? "var(--orange)" : "var(--red-d)";
+  const issues = [];
+  const html = words.map(w => {
+    const parts = w.py.map(() => r.res[k++]);
+    const worst = parts.reduce((a, x) => Math.min(a, x.score), 1);
+    parts.forEach(x => {
+      const sy = `<b>${PRON.mk(x.s.base.replace(/v/g, "ü"), x.s.t)}</b> (${w.hz})`;
+      if (x.ini.st === "bad") issues.push({ t: `${sy} : consonne « ${x.s.ini} », j'ai entendu « ${x.ini.alt} ».`, tip: tipIni(x.s.ini, x.ini.alt), f: { k: "ini", v: x.s.ini } });
+      if (x.fin.st === "bad") issues.push({ t: `${sy} : voyelle « ${x.s.fin.replace(/v/g, "ü")} », j'ai entendu « ${String(x.fin.alt).replace(/v/g, "ü")} ».`, tip: tipFin(x.s.fin, x.fin.alt, x.s.ini), f: { k: "fin", v: x.s.fin } });
+      if (x.tone.st === "bad") issues.push({ t: `${sy} : ton ${x.s.t}, j'ai entendu un ton ${x.tone.alt}.`, tip: tipTone(x.s.t, x.tone.alt), f: { k: "tone", v: x.s.t } });
+    });
+    return `<span class="tok" style="border-bottom:3px solid ${col(worst >= 0.95 ? "ok" : worst >= 0.6 ? "meh" : "bad")}">${wordHtml(w.hz)}<small>${parts.map(x => `<span style="color:${col(x.score >= 0.95 ? "ok" : x.score >= 0.6 ? "meh" : "bad")}">${PRON.mk(x.s.base.replace(/v/g, "ü"), x.s.t)}${x.s.er ? "r" : ""}</span>`).join("")}</small></span>`;
+  }).join("");
+  return { html, issues };
+}
+rRole = function (ex, b) {
+  const sc = ex.sc, me = "ed", who = sceneCast(sc), scores = [];
+  let i = 0;
+  const alive = () => SES && SES.queue[SES.i] === ex && $("#rl");
+  const sayLine = async (l, rate = 1) => { const k = ttsKey(l[1], D.cast[l[0]].voice); await playParts(k ? [k] : l[1].split(" ").filter(t => !PUNCT.test(t)).flatMap(wordParts), 0.1, rate); };
+  const talk = (k, on) => $$(".fig", b).forEach(f => f.classList.toggle("talk", on && f.dataset.who === k));
+  const step = async () => {
+    while (i < sc.lines.length && sc.lines[i][0] !== me) {
+      if (!alive()) return;
+      const l = sc.lines[i];
+      $("#rl").innerHTML = lineHtml(l, true); tokTips($("#rl")); foot("");
+      talk(l[0], true); await sayLine(l); talk(l[0], false);
+      if (!alive()) return; i++; await new Promise(r => setTimeout(r, 350));
+    }
+    if (!alive()) return;
+    if (i >= sc.lines.length) return finishRole();
+    myTurn(sc.lines[i]);
+  };
+  const finishRole = () => {
+    const avg = scores.length ? Math.round(scores.reduce((a, v) => a + v, 0) / scores.length) : null;
+    $("#rl").innerHTML = `<div class="note" style="margin:0"><h3>Scène jouée</h3>${avg != null ? `<p>Ta prononciation sur tes répliques : <b>${avg}/100</b>.</p>${avg >= 85 ? "<p class='small'>Très bien : tu peux passer à la suite.</p>" : "<p class='small'>Rejoue la scène plus tard pour améliorer ce score : les sons à travailler sont dans Profil → Ta prononciation.</p>"}` : "<p>Tu as joué toute la scène.</p>"}</div>`;
+    foot(`<button class="btn" id="cont">Continuer</button>`); $("#cont").onclick = next;
+  };
+  const myTurn = l => {
+    const words = lineSyllables(l[1]), n = words ? words.reduce((a, w) => a + w.py.length, 0) : 0;
+    const canListen = words && PRON.state() !== "failed";
+    $("#rl").innerHTML = `<div class="sline cur"><span class="who" style="color:${D.cast.ed.look.top}">À toi (${D.cast.ed.zh})</span><div class="sent" style="margin:0;justify-content:flex-start">${sentHtml(l[1], S.set.scPy !== false)}</div><div class="small mute">${esc(l[2])}</div></div>
+      <div class="row" style="justify-content:center;margin:8px 0"><button class="pill" id="model">🔊 Modèle</button><button class="pill" id="slow">🐢 Lentement</button><button class="pill" id="mine" style="display:none">▶︎ Ma voix</button></div>
+      <div id="rres"></div><div id="rrec"></div>`;
+    tokTips($("#rl"));
+    $("#model").onclick = () => sayLine([me, l[1]]); $("#slow").onclick = () => sayLine([me, l[1]], 0.75);
+    let userBuf = null;
+    $("#mine").onclick = () => { if (!userBuf) return; stopAudio(); const s = ac().createBufferSource(); s.buffer = userBuf; s.connect(AC.destination); s.start(); curSrc = [s]; };
+    if (!canListen) {
+      $("#rres").innerHTML = `<p class="small mute" style="text-align:center">Dis la réplique à voix haute, puis compare avec le modèle.</p>`;
+      foot(`<button class="btn" id="said">Suite</button>`); $("#said").onclick = () => { i++; step(); }; return;
+    }
+    PRON.load().catch(() => {});
+    const showRec = () => {
+      $("#rres").innerHTML = ""; foot(`<button class="btn ghost" id="skipl">Passer cette réplique</button>`); $("#skipl").onclick = () => { i++; step(); };
+      recorderUI($("#rrec"), buf => setTimeout(() => analyse(buf), 30), () => { $("#rres").innerHTML = `<b style="color:var(--red)">Impossible de lire cet enregistrement.</b>`; }, { max: Math.min(14000, 2500 + n * 550), label: "🎙️ Dis ta réplique" });
+    };
+    const analyse = async buf => {
+      userBuf = buf; $("#mine").style.display = ""; $("#rrec").innerHTML = "";
+      $("#rres").innerHTML = `<div class="small mute" style="text-align:center">${PRON.state() === "ready" ? "J'écoute ta réplique…" : "Chargement du moteur de reconnaissance (une seule fois)…"}</div>`;
+      let r; try { r = await PRON.assess(buf, words.flatMap(w => w.py)); } catch (e) { console.error(e); r = { failed: true }; }
+      if (!alive()) return;
+      const again = (msg) => { $("#rres").innerHTML = msg; foot(`<div class="row"><button class="btn ghost" style="flex:1" id="skipl">Passer</button><button class="btn" style="flex:1" id="again">Réessayer</button></div>`); $("#again").onclick = showRec; $("#skipl").onclick = () => { i++; step(); }; };
+      if (r.failed) return again(`<p class="small" style="text-align:center">Le moteur de reconnaissance n'a pas pu démarrer ici. Compare avec le modèle, puis passe à la suite.</p>`);
+      if (r.silent) return again(`<div style="text-align:center"><b style="color:var(--red)">Je n'ai rien entendu.</b><div class="small mute">Parle plus fort, près du micro.</div></div>`);
+      if (r.garbage || r.unsupported) return again(`<div style="text-align:center"><b style="color:var(--red)">Je n'ai pas reconnu ta réplique.</b><div class="small mute">Écoute le modèle, puis dis toute la phrase, calmement.${r.heard ? `<br>J'ai entendu : ${esc(r.heard)}` : ""}</div></div>`);
+      pronTrack(r.res);
+      const fb = roleFeedback(words, r), sc2 = r.score, c = sc2 >= 85 ? "var(--green-d)" : sc2 >= 60 ? "var(--orange)" : "var(--red-d)";
+      $("#rres").innerHTML = `<div style="text-align:center;font-size:26px;font-weight:900;color:${c}">${sc2}/100</div>
+        <div class="sent" style="margin:4px 0;justify-content:center">${fb.html}</div>
+        ${fb.issues.length ? `<div class="note" style="margin:8px 0">${fb.issues.slice(0, 3).map(x => `<p class="small" style="margin:4px 0">${x.t}</p>`).join("")}<p class="small" style="margin:6px 0 0">${fb.issues[0].tip}</p></div>` : `<p class="small" style="text-align:center">${sc2 >= 85 ? "Parfait, on continue 👏" : "Presque : écoute le modèle et réessaie si tu veux."}</p>`}`;
+      tokTips($("#rres"));
+      if (sc2 >= 70) SES.right++; else SES.wrong++;
+      blip(sc2 >= 70);
+      foot(`<div class="row"><button class="btn ghost" style="flex:1" id="again">Réessayer</button><button class="btn" style="flex:1" id="said">Suite</button></div>`);
+      $("#again").onclick = showRec;
+      $("#said").onclick = () => { scores.push(sc2); i++; save(); step(); };
+    };
+    showRec();
+  };
+  b.innerHTML = `<div class="q">Joue le rôle d'Édouard</div><div class="small mute" style="margin-bottom:8px">Les autres parlent ; à ton tour, dis ta réplique : l'appli t'écoute et te corrige.</div>${stageHtml(sc, who)}<div id="rl" style="margin-top:10px"></div>`;
+  foot(""); PRON.load().catch(() => {}); setTimeout(step, 400);
 };
 
 /* ---------- Peinture : aquarelle, pinceau, ensō (SVG générés) ---------- */
