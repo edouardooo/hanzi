@@ -249,6 +249,10 @@ input.pyin{width:100%;font-family:var(--hz);font-size:25px;padding:14px;border:n
 .cv-b .tok .hz{font-size:22px}
 .cv-rep{position:absolute;right:-6px;top:-10px;transform:scale(.8)}
 .cv-idea{padding:6px 10px;margin-top:6px;border:1px dashed var(--rule);border-radius:12px}
+.cv-mic{display:flex;align-items:center;justify-content:center;gap:10px}
+.cv-mic.off{filter:grayscale(.6);opacity:.85}
+.cv-lvl{width:10px;height:22px;border-radius:5px;background:rgba(255,255,255,.35);display:inline-flex;align-items:flex-end;overflow:hidden}
+.cv-lvl i{display:block;width:100%;height:100%;background:#fff;transform-origin:bottom;transform:scaleY(.08);transition:transform .08s}
 </style>
 <link rel="manifest" href="manifest.webmanifest"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="汉字"><meta name="apple-mobile-web-app-status-bar-style" content="default"><link rel="apple-touch-icon" href="icon-180.png"><meta name="theme-color" content="#F6F1E7">
 <script>if ("serviceWorker" in navigator && window.top === window) { navigator.serviceWorker.register("sw.js"); if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); }</script></head>
@@ -2512,10 +2516,14 @@ const PRON = (() => {
     const cache = new Map(), ctx = new Map();
     pre.forEach(c => { for (let u = 0; u <= c.q.length; u++) { const x = KWS.ctxOf(c.q, u); ctx.set(x.join(","), x); } });
     await KWS.grid(E, T, [...ctx.values()], cache);
-    pre.forEach(c => { c.lp = KWS.seqLogp(T, c.q, cache); c.per = c.lp / c.q.length; });
-    pre.sort((a, b) => b.lp - a.lp);
+    pre.forEach(c => { c.lp = KWS.seqLogp(T, c.q, cache); c.per = c.lp / c.q.length; c.sc = c.lp - 1.5 * Math.max(0, c.q.length - heardT.length - 1); });
+    pre.sort((a, b) => b.sc - a.sc);
     const best = pre[0];
     if (best.per < (best.q.length <= 3 ? -5 : -2.6) || best.d > 0.6) return { garbage: true, heard: heardT.join(" "), per: best.per };
+    // ce qui est entendu librement est-il nettement plus probable que la meilleure réponse prévue ? → tu as dit autre chose
+    const Hq = heardT.map(t => ASR_TOK[t]).filter(x => x != null);
+    if (Hq.length) { const hc = new Map(), cx = new Map(); for (let u = 0; u <= Hq.length; u++) { const x = KWS.ctxOf(Hq, u); cx.set(x.join(","), x); } await KWS.grid(E, T, [...cx.values()], hc);
+      const gh = KWS.seqLogp(T, Hq, hc); if (gh - best.lp > 6 + 0.4 * best.q.length) return { garbage: true, heard: heardT.join(" "), per: best.per, other: true }; }
     const r = await assess(null, cands[best.i].syls, { enc });
     return Object.assign(r, { idx: best.i, heard: heardT.join(" ") });
   }
@@ -2785,7 +2793,7 @@ rRole = function (ex, b) {
 const CV = (() => {
   const FUNC = new Set("我 你 他 她 是 不 很 吗 呢 了 的 也 一 个 在 有 没有 和 都 好".split(" "));
   const toks = zh => zh.split(" ").filter(t => t && !PUNCT.test(t));
-  const isKnown = w => !!S.cards[w] || FUNC.has(w);
+  const isKnown = w => !!S.cards[w] || FUNC.has(w) || ([...w].length > 1 && [...w].every(c => S.cards[c] || FUNC.has(c)));
   const content = zh => toks(zh).filter(w => !FUNC.has(w));
   function expand(tpl) {
     const m = tpl.match(/\{(\w+)\}/), base = tpl.replace(/\{\w+\}/, "").replace(/\s+/g, " ").trim();
@@ -2826,14 +2834,57 @@ function viewTalk() {
   return `<div class="sec"><div><h2>Discussion</h2><div class="sub">Parle chinois à voix haute, avec les mots que tu as appris.</div></div></div>${talkCard()}
    <div class="note"><h3>Comment ça marche</h3><p class="small">Commence par dire bonjour. 小月 te pose des questions avec ton vocabulaire ; réponds par une phrase simple. L'appli reconnaît ce que tu dis parmi les réponses possibles, te montre ta prononciation son par son, et choisit la question suivante pour te faire employer des mots que tu n'as pas encore utilisés. Bloqué ? Touche « Idées », ou dis « 请再说一下 » pour qu'elle répète.</p></div>`;
 }
+/* Écoute mains libres : micro ouvert toute la discussion, détection automatique du début et de la fin de ta phrase */
+async function openHandsFree() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return null;
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); } catch (e) { return null; }
+  const ctx = ac(); try { await ctx.resume(); } catch (e) {}
+  const src = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(2048, 1, 1), mute = ctx.createGain(); mute.gain.value = 0;
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  const SR = ctx.sampleRate, CH = 2048 / SR;
+  let job = null;
+  proc.onaudioprocess = e => {
+    if (!job) return;
+    const x = e.inputBuffer.getChannelData(0), chunk = new Float32Array(x); let r = 0; for (let i = 0; i < x.length; i++) r += x[i] * x[i]; r = Math.sqrt(r / x.length);
+    job.onLevel && job.onLevel(r);
+    job.t += CH;
+    if (job.t < 0.25) return; // laisse retomber l'écho de la voix de 小月
+    if (job.cal < 6) { job.noise.push(r); job.cal++; job.pre.push(chunk); return; }
+    const floor = job.noise.slice().sort((a, b) => a - b)[Math.floor(job.noise.length / 2)] || 0.002, thr = Math.max(floor * 3.2, 0.012);
+    if (!job.speaking) {
+      job.pre.push(chunk); if (job.pre.length > 8) job.pre.shift();
+      job.hot = r > thr ? job.hot + 1 : 0;
+      if (!job.speaking && r < thr) { job.noise.push(r); if (job.noise.length > 40) job.noise.shift(); }
+      if (job.hot >= 3) { job.speaking = true; job.buf = job.pre.slice(); job.pre = []; job.quiet = 0; job.len = 0; job.onStart && job.onStart(); }
+      else if (job.t > job.max) { const j = job; job = null; j.onTimeout && j.onTimeout(); }
+      return;
+    }
+    job.buf.push(chunk); job.len += CH;
+    job.quiet = r < thr * 0.6 ? job.quiet + CH : 0;
+    if (job.quiet > 0.85 || job.len > 9) {
+      const j = job; job = null;
+      const n = j.buf.reduce((a, c) => a + c.length, 0), ab = ctx.createBuffer(1, n, SR), d = ab.getChannelData(0); let o = 0; j.buf.forEach(c => { d.set(c, o); o += c.length; });
+      if (j.len < 0.3) return j.onTimeout && j.onTimeout(true);
+      j.onSpeech(ab);
+    }
+  };
+  return {
+    listen(o) { job = Object.assign({ t: 0, cal: 0, noise: [], pre: [], hot: 0, speaking: false, max: 20 }, o); },
+    stop() { job = null; },
+    close() { job = null; try { proc.disconnect(); src.disconnect(); stream.getTracks().forEach(t => t.stop()); } catch (e) {} }
+  };
+}
 async function talkStart() {
   if (!BANK.ready) return toast("Chargement de l'audio…");
+  const hfP = openHandsFree();
   toast("Chargement des voix…"); await loadTTS("cv"); PRON.load().catch(() => {});
+  const hf = await hfP;
   const st = { asked: new Set(), used: new Set(), follow: null, scores: [], q: null, mode: "start", fails: 0, usable: CV.usable() };
   const el = document.createElement("div"); el.id = "ses";
   el.innerHTML = `<div class="bar"><button class="x" id="quit">✕</button><div class="prog"><i style="width:0"></i></div><span class="small mute" id="cvc"></span></div><div class="body" id="cvb" style="padding-bottom:10px"></div><div class="foot" id="cvf"></div>`;
   document.body.appendChild(el);
-  let alive = true; $("#quit").onclick = () => { alive = false; stopAudio(); el.remove(); render(); };
+  let alive = true, paused = false, relisten = null; $("#quit").onclick = () => { alive = false; stopAudio(); hf && hf.close(); el.remove(); render(); };
   const log = $("#cvb"), F = $("#cvf");
   const counter = () => { const n = st.usable.size, u = [...st.used].filter(w => st.usable.has(w)).length; $("#cvc").textContent = `${u} / ${n} mots`; $("#ses .prog i").style.width = (n ? u / n * 100 : 0) + "%"; };
   const scroll = () => setTimeout(() => log.scrollTo({ top: log.scrollHeight, behavior: "smooth" }), 30);
@@ -2858,15 +2909,29 @@ async function talkStart() {
   };
   const turn = () => {
     if (!alive) return;
-    F.innerHTML = `<div class="row" style="gap:8px"><button class="btn ghost" id="cvIdea" style="flex:1">💡 Idées</button><div id="cvRec" style="flex:2"></div></div>
+    F.innerHTML = `<div class="row" style="gap:8px"><button class="btn ghost" id="cvIdea" style="flex:1">💡 Idées</button><div id="cvRec" style="flex:2">${hf ? `<button class="btn blue cv-mic" id="cvMic"><span class="cv-lvl"><i></i></span><span id="cvMicT">${paused ? "▶︎ Reprendre l'écoute" : "Je t'écoute…"}</span></button>` : ""}</div></div>
       <div class="row" style="justify-content:space-between;margin-top:6px"><button class="link small" id="cvSkip">${st.mode === "q" ? "Passer la question" : st.mode === "end" ? "Terminer" : ""}</button><button class="link small" id="cvFr">${S.set.scFr ? "Masquer" : "Voir"} les traductions</button></div><div id="cvIdeas"></div>`;
-    recorderUI($("#cvRec"), buf => setTimeout(() => heard(buf), 20), () => sys("Impossible de lire cet enregistrement."), { max: 7000, label: "🎙️ Réponds" });
-    $("#cvIdea").onclick = () => { $("#cvIdeas").innerHTML = ideas().map(c => `<div class="cv-idea" data-z="${esc(c.zh)}"><div class="sent" style="margin:0;justify-content:flex-start">${sentHtml(c.zh, true)}</div></div>`).join("") || `<p class="small mute">Dis simplement « 我不知道 » (je ne sais pas).</p>`; $$(".cv-idea").forEach(x => x.onclick = () => playParts(CV.toks(x.dataset.z).flatMap(wordParts), 0.08)); };
+    if (hf) {
+      const listen = () => {
+        paused = false; $("#cvMicT").textContent = "Je t'écoute… parle quand tu veux"; $("#cvMic").classList.remove("off");
+        hf.listen({
+          onLevel: r => { const i = $("#cvMic .cv-lvl i"); if (i) i.style.transform = `scaleY(${Math.min(1, r * 18 + 0.08)})`; },
+          onStart: () => { const t = $("#cvMicT"); if (t) t.textContent = "Je t'entends…"; },
+          onSpeech: buf => heard(buf),
+          onTimeout: short => { if (!alive) return; if (short) return listen(); paused = true; const t = $("#cvMicT"); if (t) { t.textContent = "▶︎ Reprendre l'écoute"; $("#cvMic").classList.add("off"); } }
+        });
+      };
+      $("#cvMic").onclick = () => { if (paused) listen(); else { hf.stop(); paused = true; $("#cvMicT").textContent = "▶︎ Reprendre l'écoute"; $("#cvMic").classList.add("off"); } };
+      relisten = listen;
+      if (!paused) listen(); else $("#cvMic").classList.add("off");
+    } else recorderUI($("#cvRec"), buf => setTimeout(() => heard(buf), 20), () => sys("Impossible de lire cet enregistrement."), { max: 7000, label: "🎙️ Réponds" });
+    $("#cvIdea").onclick = () => { $("#cvIdeas").innerHTML = ideas().map(c => `<div class="cv-idea" data-z="${esc(c.zh)}"><div class="sent" style="margin:0;justify-content:flex-start">${sentHtml(c.zh, true)}</div></div>`).join("") || `<p class="small mute">Dis simplement « 我不知道 » (je ne sais pas).</p>`; $$(".cv-idea").forEach(x => x.onclick = async () => { hf && hf.stop(); await playParts(CV.toks(x.dataset.z).flatMap(wordParts), 0.08); if (hf && !paused && alive && relisten) relisten(); }); };
     $("#cvFr").onclick = () => { S.set.scFr = !S.set.scFr; save(); $$(".cv-fr").forEach(f => f.style.display = S.set.scFr ? "block" : "none"); $("#cvFr").textContent = (S.set.scFr ? "Masquer" : "Voir") + " les traductions"; };
-    $("#cvSkip").onclick = async () => { if (st.mode === "end") return finish(); if (st.mode !== "q") return; F.innerHTML = ""; await partner(react("dunno")); ask(); };
+    $("#cvSkip").onclick = async () => { hf && hf.stop(); if (st.mode === "end") return finish(); if (st.mode !== "q") return; F.innerHTML = ""; await partner(react("dunno")); ask(); };
     if (st.mode === "start" && !log.children.length) sys(`Commence par dire bonjour à 小月 : <b>你好！</b> (nǐ hǎo)`);
   };
   const heard = async buf => {
+    hf && hf.stop();
     F.innerHTML = `<div class="small mute" style="text-align:center;padding:14px">${PRON.state() === "ready" ? "Je t'écoute…" : "Chargement du moteur de reconnaissance…"}</div>`;
     let r; try { r = await PRON.choose(buf, cands()); } catch (e) { console.error(e); r = { failed: true }; }
     if (!alive) return;
@@ -2902,6 +2967,7 @@ async function talkStart() {
     await partner(q.zh, q.fr); turn();
   };
   const finish = () => {
+    hf && hf.close();
     const n = st.usable.size, u = [...st.used].filter(w => st.usable.has(w)), avg = st.scores.length ? Math.round(st.scores.reduce((a, v) => a + v, 0) / st.scores.length) : null;
     S.talk = S.talk || { n: 0, best: 0 }; S.talk.n++; S.talk.best = Math.max(S.talk.best, u.length); addXp(10 + u.length); save();
     const left = [...st.usable].filter(w => !st.used.has(w));
@@ -2910,6 +2976,8 @@ async function talkStart() {
     $("#cvClose").onclick = () => $("#quit").click();
     $("#cvAgain").onclick = () => { $("#quit").click(); talkStart(); };
   };
+  if (!hf) sys("Micro direct indisponible ici : appuie sur « Réponds » à chaque tour (dans l'appli installée, l'écoute est automatique).");
+  else sys("Micro ouvert : parle simplement quand c'est ton tour, l'appli détecte quand tu as fini.");
   counter(); turn();
 }
 Object.assign(ACT, { talkStart() { talkStart(); } });
