@@ -431,7 +431,7 @@ async function initCloud() {
 }
 // ---- Sauvegarde manuelle (code à copier dans tes notes) ----
 // Format HANZI2 : JSON compressé (deflate) en base64url + somme de contrôle, pour détecter un code tronqué.
-const KEEP = ["v", "updated", "xp", "streak", "lastDay", "days", "done", "cards", "chars", "sents", "toneStats", "set", "lessonsDone", "reviews", "dayCount", "speak", "themes", "exams", "acc", "cacc"];
+const KEEP = ["v", "updated", "xp", "streak", "lastDay", "days", "done", "cards", "chars", "sents", "toneStats", "set", "lessonsDone", "reviews", "dayCount", "speak", "themes", "exams", "acc", "cacc", "pv", "trHist", "talk"];
 const fnv = str => { let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return (h >>> 16).toString(16).padStart(4, "0"); };
 const b64u = u8 => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
 const unb64u = t => { t = t.replace(/-/g, "+").replace(/_/g, "/"); while (t.length % 4) t += "="; const s = atob(t), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; };
@@ -810,7 +810,7 @@ function viewMe() {
     ${[["fluid", "Voix fluides"], ["native", "Mots natifs"], ["device", "Voix du téléphone"]].map(([v, l]) => `<button class="pill" style="${(S.set.voice === v || (v === "fluid" && fluidOn())) ? "background:var(--blue);color:#fff" : ""}" data-act="setVoice" data-v="${v}">${l}</button>`).join(" ")} <button class="pill" data-act="testVoice">▶︎ Tester</button></div>
    </div>
    ${pronCard()}
-   ${pushCard()}
+   ${pushCard()}${offlineCard()}
    <div class="card"><h3>Ma sauvegarde</h3><p class="small mute">${esc(cloudNote)}${lastCloud ? ` Dernier envoi : ${new Date(lastCloud).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}.` : ""} Les mises à jour de l'appli ne peuvent plus effacer ta progression : ce qui est sur le téléphone et ce qui est en ligne est fusionné, et une copie de ta meilleure progression est gardée à part.</p>
     <div class="row" style="flex-wrap:wrap;gap:8px"><button class="pill" data-act="bkExport">Copier mon code de sauvegarde</button><button class="pill" data-act="bkImport">Restaurer un code</button>${cloudReady ? `<button class="pill" data-act="bkList">Copies automatiques</button>` : ""}</div><div id="bkBox"></div></div>
    <div class="card small mute"><b>Crédits</b><br>Audio natif : <a href="https://github.com/hugolpz/audio-cmn">audio-cmn</a> — syllabes par Chen Wang, mots HSK par Yue Tan, projet Hugo Lopez (PLIDAM, INALCO), CC BY-SA. Syllabes voix 3 et 4 : plateforme de données ouvertes de Taïwan (data.gov.tw, jeu 5961, Open Government Data License 1.0), via Punpuf/shenzhen-mandarin-audio. Phrases natives : corpus AISHELL-3 (218 locuteurs, Apache-2.0), via fbngrm/mandarin-sentence-audio. Voix fluides (phrases des leçons, scènes, épreuves) : synthèse neuronale Kokoro-82M (Apache-2.0, 7 voix chinoises), via sherpa-onnx ; ce ne sont pas des enregistrements humains.<br>Ordre des traits : <a href="https://hanziwriter.org">Hanzi Writer</a>, données Make Me a Hanzi (Arphic Public License).<br>Répétition espacée : algorithme FSRS v4.5.</div>
@@ -3261,6 +3261,24 @@ Object.assign(ACT, {
 });
 const _viewExploreTR = viewExplore;
 viewExplore = function () { return trCard() + _viewExploreTR(); };
+
+/* ---------- Hors ligne : état du cache et mises à jour ---------- */
+function offlineCard() {
+  if (!("serviceWorker" in navigator) || window.top !== window || !navigator.serviceWorker.controller) return "";
+  setTimeout(() => navigator.serviceWorker.ready.then(reg => (navigator.serviceWorker.controller || reg.active).postMessage("status")).catch(() => {}), 30);
+  return `<div class="card"><h3>Hors ligne</h3><p class="small" id="offSt" style="margin:4px 0 0">Vérification…</p></div>`;
+}
+if ("serviceWorker" in navigator && window.top === window) {
+  navigator.serviceWorker.addEventListener("message", e => {
+    const d = e.data, el = $("#offSt"); if (!d || d.type !== "status" || !el) return;
+    el.innerHTML = d.core === d.coreN
+      ? `✓ Leçons du jour, révisions, calligraphie et audio disponibles sans réseau.${d.asr === d.asrN ? "<br>✓ Correction de prononciation et discussion aussi." : `<br>Moteur de prononciation : téléchargement en cours (${d.asr}/${d.asrN}). Garde l'appli ouverte avec du réseau.`}<br><span class="mute">Sans réseau, seuls le traducteur de phrases et les rappels attendent le retour de la connexion.</span>`
+      : `En préparation (${d.core}/${d.coreN} fichiers)… Ouvre l'appli une fois avec du réseau, de préférence en Wi-Fi (environ 40 Mo).`;
+  });
+  // nouvelle version installée : on recharge dès que tu n'es pas en pleine leçon
+  const had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (!had) return; const go = () => { if ($("#ses")) return setTimeout(go, 4000); location.reload(); }; go(); });
+}
 
 /* ---------- Peinture : aquarelle, pinceau, ensō (SVG générés) ---------- */
 const PAINT = (() => {
