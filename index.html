@@ -163,6 +163,8 @@ input.pyin{width:100%;font-family:var(--hz);font-size:25px;padding:14px;border:n
 .tiles{display:flex;gap:10px;margin:20px 0}
 .tile{flex:1;padding:10px 4px;background:center/100% 100% no-repeat}
 .tile b{display:block;font-size:13px;font-weight:500;color:var(--ink2)}
+.tile b[style*="background"]{color:#1B1D28;font-weight:700;font-size:14px;padding:3px 8px;border-radius:6px;margin-bottom:4px}
+@media (prefers-color-scheme: light){.tile b[style*="--blue"],.tile b[style*="--red"]{color:#fff}}
 .tile span{display:block;font-family:var(--hand);font-size:34px;font-weight:700;line-height:1.1}
 /* stats */
 .bars{display:flex;align-items:flex-end;gap:7px;height:90px;margin-top:18px}
