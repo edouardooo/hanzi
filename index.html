@@ -2103,11 +2103,28 @@ function hskReady() {
   if (ex.length) { const L = ex.reduce((a, e) => a + e.L, 0) / ex.length, R = ex.reduce((a, e) => a + e.R, 0) / ex.length; if (Math.abs(L - R) >= 15) tip += ` Point faible : ${L < R ? "l'écoute" : "la lecture"}.`; }
   return { pct, seen, n: h3.length, ws, tip, lastFull };
 }
+// date estimée : rythme réel de leçons (hors calligraphie, faite en parallèle) + ~3 semaines de consolidation
+function hskEta(r) {
+  const td = today(), core = LESSONS.filter(l => l.kind !== "write"), doneN = core.filter(l => S.done[l.id]).length, left = core.length - doneN;
+  S.lsLog = S.lsLog || {}; if (S.lsLog[td] !== doneN) { S.lsLog[td] = doneN; const ks = Object.keys(S.lsLog).sort(); while (ks.length > 90) delete S.lsLog[ks.shift()]; save(); }
+  const dn = k => Math.round(new Date(k + "T12:00").getTime() / DAY), now = dn(td);
+  let rate = null, basis = "";
+  const ref = Object.keys(S.lsLog).filter(k => now - dn(k) >= 7).sort((a, b) => Math.abs(now - dn(a) - 14) - Math.abs(now - dn(b) - 14))[0];
+  if (ref) { rate = (doneN - S.lsLog[ref]) / (now - dn(ref)); basis = `sur les ${now - dn(ref)} derniers jours`; }
+  else { const first = Object.keys(S.days || {}).filter(k => /^\d{4}-\d\d-\d\d$/.test(k)).sort()[0]; if (first && doneN) { rate = doneN / Math.max(7, now - dn(first) + 1); basis = "depuis ton début"; } }
+  const consol = r.seen < r.n ? 21 : r.ws < .8 ? Math.ceil(21 * (.8 - r.ws) / .8) + 5 : r.lastFull != null && r.lastFull >= 140 ? 0 : 5;
+  const when = d => { const x = new Date(Date.now() + d * DAY), m = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"][x.getMonth()]; return (x.getDate() <= 10 ? "début " : x.getDate() <= 20 ? "mi-" : "fin ") + m + " " + x.getFullYear(); };
+  if (!left && !consol) return { txt: "Tu es prêt : tu peux t'inscrire à la prochaine session." };
+  if (!left) return { txt: `Date estimée de passage : <b>${when(consol)}</b>, le temps de consolider les révisions.` };
+  if (!rate || rate < 0.05) return { txt: `Date estimée : fais quelques leçons cette semaine pour que je calcule ton rythme. À 2 leçons par jour, ce serait <b>${when(left / 2 + consol)}</b>.` };
+  const eta = left / rate + consol, fast = rate < 1.8 ? left / 2 + consol : null;
+  return { txt: `Date estimée de passage : <b>${when(eta)}</b> à ton rythme actuel (${String(Math.round(rate * 10) / 10).replace(".", ",")} leçon${rate >= 2 ? "s" : ""} par jour ${basis}, puis environ 3 semaines de consolidation).${fast != null && eta - fast >= 14 ? ` À 2 leçons par jour : <b>${when(fast)}</b>.` : ""}` };
+}
 function readyCard(compact) {
-  const r = hskReady();
+  const r = hskReady(), eta = hskEta(r);
   return `<div class="card"><div class="row" style="justify-content:space-between"><h3 style="margin:0">Objectif HSK 1</h3><b style="font-family:var(--hand);font-size:28px;color:var(--indigo)">${r.pct} %</b></div>
    <div style="height:10px;border-radius:6px;background:var(--line);margin:8px 0;overflow:hidden"><div style="height:100%;width:${r.pct}%;background:var(--indigo)"></div></div>
-   <div class="small mute">${r.seen} / ${r.n} mots vus${r.lastFull != null ? ` · dernière épreuve complète : ${r.lastFull} / 200` : ""}</div><p class="small" style="margin:6px 0 0">${r.tip}</p>
+   <div class="small mute">${r.seen} / ${r.n} mots vus${r.lastFull != null ? ` · dernière épreuve complète : ${r.lastFull} / 200` : ""}</div><p class="small" style="margin:6px 0 0">${eta.txt}</p><p class="small" style="margin:6px 0 0">${r.tip}</p>
    ${compact ? `<button class="link" data-act="goExplore" style="margin-top:6px">Épreuves blanches</button>` : ""}</div>`;
 }
 
